@@ -26,3 +26,5 @@ bash /path/to/patches_m2461/apply.sh
 ```
 
 Device tree: https://github.com/16Back233/device_meizu_m2461 · Vendor: https://github.com/16Back233/vendor_meizu_m2461
+
+完整构建与刷机包步骤见设备树 README：https://github.com/16Back233/device_meizu_m2461#构建完整刷机包fastboot-线刷
