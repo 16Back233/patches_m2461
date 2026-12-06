@@ -1,0 +1,32 @@
+diff --git a/extphone/Android.bp b/extphone/Android.bp
+index 0e2dd51..4dd1455 100644
+--- a/extphone/Android.bp
++++ b/extphone/Android.bp
+@@ -2,7 +2,10 @@
+ java_library {
+     name: "extphonelib",
+     provides_uses_lib: "com.qti.extphone.extphonelib",
+-    installable: true,
++    // The real stock jar is copied to system_ext/framework by
++    // vendor/meizu/m2461/telephony/telephony.mk; don't also install the
++    // jar built here at the same path (duplicate make rule).
++    installable: false,
+     sdk_version: "system_current",
+     libs: [
+         "framework-annotations-lib",
+diff --git a/qti-hidl-wrapper/Android.bp b/qti-hidl-wrapper/Android.bp
+index 7db60fe..25a8590 100644
+--- a/qti-hidl-wrapper/Android.bp
++++ b/qti-hidl-wrapper/Android.bp
+@@ -18,7 +18,10 @@ java_library {
+ 
+     name: "qti-telephony-hidl-wrapper-prd",
+     provides_uses_lib: "qti-telephony-hidl-wrapper-prd",
+-    installable: true,
++    // The real stock jar is copied to product/framework by
++    // vendor/meizu/m2461/telephony/telephony.mk; don't also install the
++    // empty placeholder jar at the same path (duplicate make rule).
++    installable: false,
+     product_specific: true,
+     sdk_version: "system_current",
+ 

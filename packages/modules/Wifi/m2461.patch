@@ -1,0 +1,149 @@
+diff --git a/service/java/com/android/server/wifi/HostapdHalAidlImp.java b/service/java/com/android/server/wifi/HostapdHalAidlImp.java
+index 3107b85..f189205 100644
+--- a/service/java/com/android/server/wifi/HostapdHalAidlImp.java
++++ b/service/java/com/android/server/wifi/HostapdHalAidlImp.java
+@@ -1148,8 +1148,14 @@ public class HostapdHalAidlImp implements IHostapdHal {
+             channelParamsList[i].bandMask = getHalBandMask(band);
+             channelParamsList[i].acsChannelFreqRangesMhz = new FrequencyRange[0];
+             if (channelParamsList[i].enableAcs) {
+-                channelParamsList[i].acsShouldExcludeDfs = !mResourceCache
+-                        .getBoolean(R.bool.config_wifiSoftapAcsIncludeDfs);
++                // A M2461 user who selects 160 MHz supplies complete, permitted 5 GHz blocks.
++                // Apply normal DFS rules within those blocks instead of excluding them entirely.
++                boolean useM2461WideChannels = "m2461".equals(android.os.Build.DEVICE)
++                        && band == SoftApConfiguration.BAND_5GHZ
++                        && config.getMaxChannelBandwidth() == SoftApInfo.CHANNEL_WIDTH_160MHZ
++                        && config.getAllowedAcsChannels(band).length > 0;
++                channelParamsList[i].acsShouldExcludeDfs = !useM2461WideChannels
++                        && !mResourceCache.getBoolean(R.bool.config_wifiSoftapAcsIncludeDfs);
+                 if (ApConfigUtil.isSendFreqRangesNeeded(band, mContext, config)) {
+                     prepareAcsChannelFreqRangesMhz(channelParamsList[i], band, config);
+                 }
+diff --git a/service/java/com/android/server/wifi/SoftApManager.java b/service/java/com/android/server/wifi/SoftApManager.java
+index 79b0743..0ae2cf6 100644
+--- a/service/java/com/android/server/wifi/SoftApManager.java
++++ b/service/java/com/android/server/wifi/SoftApManager.java
+@@ -33,6 +33,7 @@ import android.net.wifi.SoftApConfiguration;
+ import android.net.wifi.SoftApInfo;
+ import android.net.wifi.SoftApState;
+ import android.net.wifi.WifiAnnotations;
++import android.net.wifi.WifiAvailableChannel;
+ import android.net.wifi.WifiClient;
+ import android.net.wifi.WifiContext;
+ import android.net.wifi.WifiInfo;
+@@ -906,6 +907,49 @@ public class SoftApManager implements ActiveModeManager {
+         return true;
+     }
+ 
++    private SoftApConfiguration getM2461PreferredWidthConfig(SoftApConfiguration config) {
++        if (!"m2461".equals(android.os.Build.DEVICE)
++                || mSpecifiedModeConfiguration.getTargetMode() != WifiManager.IFACE_IP_MODE_TETHERED
++                || config.isBandOptimizationEnabled()
++                || config.getBand() != SoftApConfiguration.BAND_5GHZ
++                || config.getChannel() != 0
++                || !mCurrentSoftApCapability.areFeaturesSupported(
++                        SoftApCapability.SOFTAP_FEATURE_ACS_OFFLOAD)) {
++            return config;
++        }
++        List<WifiAvailableChannel> usable = mWifiNative.getUsableChannels(
++                WifiScanner.WIFI_BAND_5_GHZ_WITH_DFS, WifiAvailableChannel.OP_MODE_SAP,
++                WifiAvailableChannel.FILTER_REGULATORY);
++        if (usable == null) return config;
++        List<Integer> oem = ApConfigUtil.convertStringToChannelList(
++                mResourceCache.getString(R.string.config_wifiSoftap5gChannelList));
++        List<Integer> allowed = usable.stream()
++                .map(WifiAvailableChannel::getFrequencyMhz)
++                .map(ScanResult::convertFrequencyMhzToChannelIfSupported)
++                .filter(channel -> channel > 0 && (oem == null || oem.isEmpty()
++                        || oem.contains(channel)))
++                .toList();
++        int[] wideChannels = getM2461WideChannels(allowed);
++        if (wideChannels.length == 0) return config;
++        return new SoftApConfiguration.Builder(config)
++                .setAllowedAcsChannels(SoftApConfiguration.BAND_5GHZ, wideChannels)
++                .setMaxChannelBandwidth(SoftApInfo.CHANNEL_WIDTH_160MHZ)
++                .build();
++    }
++
++    static int[] getM2461WideChannels(List<Integer> allowed) {
++        if (allowed.size() < 8) return new int[0];
++        List<Integer> wide = new ArrayList<>();
++        for (int first : new int[]{36, 100, 149}) {
++            List<Integer> block = new ArrayList<>(8);
++            for (int i = 0; i < 8; i++) {
++                block.add(first + i * 4);
++            }
++            if (allowed.containsAll(block)) wide.addAll(block);
++        }
++        return wide.stream().mapToInt(Integer::intValue).toArray();
++    }
++
+     /**
+      * Start a soft AP instance as configured.
+      *
+@@ -926,13 +970,13 @@ public class SoftApManager implements ActiveModeManager {
+             return startResult;
+         }
+ 
+-        // Make a copy of configuration for updating AP band and channel.
+-        SoftApConfiguration.Builder localConfigBuilder =
+-                new SoftApConfiguration.Builder(mCurrentSoftApConfiguration);
++        // Re-evaluate the wide channels each time, after the AP country code is set.
++        SoftApConfiguration startConfig = getM2461PreferredWidthConfig(mCurrentSoftApConfiguration);
++        SoftApConfiguration.Builder localConfigBuilder = new SoftApConfiguration.Builder(startConfig);
+ 
+         startResult = ApConfigUtil.updateApChannelConfig(
+                 mWifiNative, mCoexManager, mResourceCache, mCountryCode,
+-                localConfigBuilder, mCurrentSoftApConfiguration, mCurrentSoftApCapability);
++                localConfigBuilder, startConfig, mCurrentSoftApCapability);
+         if (startResult != START_RESULT_SUCCESS) {
+             Log.e(getTag(), "Failed to update AP band and channel");
+             return startResult;
+diff --git a/service/java/com/android/server/wifi/WifiApConfigStore.java b/service/java/com/android/server/wifi/WifiApConfigStore.java
+index 7860222..93fdac4 100644
+--- a/service/java/com/android/server/wifi/WifiApConfigStore.java
++++ b/service/java/com/android/server/wifi/WifiApConfigStore.java
+@@ -31,6 +31,7 @@ import android.content.pm.PackageManager;
+ import android.net.MacAddress;
+ import android.net.wifi.SoftApCapability;
+ import android.net.wifi.SoftApConfiguration;
++import android.net.wifi.SoftApInfo;
+ import android.net.wifi.SoftApConfiguration.BandType;
+ import android.net.wifi.WifiContext;
+ import android.net.wifi.WifiSsid;
+@@ -437,6 +438,9 @@ public class WifiApConfigStore {
+     }
+ 
+     private SoftApConfiguration sanitizePersistentApConfig(SoftApConfiguration config) {
++        if ("m2461".equals(android.os.Build.DEVICE)) {
++            return sanitizeM2461ApConfig(config);
++        }
+         SoftApConfiguration.Builder convertedConfigBuilder =
+                 new SoftApConfiguration.Builder(config);
+         int[] bands = config.getBands();
+@@ -483,6 +487,25 @@ public class WifiApConfigStore {
+         return convertedConfigBuilder.build();
+     }
+ 
++    private SoftApConfiguration sanitizeM2461ApConfig(SoftApConfiguration config) {
++        // Legacy presets can contain fallback band masks or multiple APs. Use the 2.4 GHz
++        // default unless a previous configuration already represents a valid single band.
++        int band = config.getChannels().size() == 1 ? config.getBand() : 0;
++        if (band != SoftApConfiguration.BAND_5GHZ
++                && !(band == SoftApConfiguration.BAND_6GHZ
++                        && config.getSecurityType() == SoftApConfiguration.SECURITY_TYPE_WPA3_SAE)) {
++            band = SoftApConfiguration.BAND_2GHZ;
++        }
++        return new SoftApConfiguration.Builder(config)
++                .setBand(band)
++                .setBandOptimizationEnabled(false)
++                .setAllowedAcsChannels(SoftApConfiguration.BAND_2GHZ, new int[0])
++                .setAllowedAcsChannels(SoftApConfiguration.BAND_5GHZ, new int[0])
++                .setAllowedAcsChannels(SoftApConfiguration.BAND_6GHZ, new int[0])
++                .setMaxChannelBandwidth(SoftApInfo.CHANNEL_WIDTH_AUTO)
++                .build();
++    }
++
+     private synchronized void persistConfigAndTriggerBackupManagerProxy(
+             SoftApConfiguration config) {
+         mPersistentWifiApConfig = config;

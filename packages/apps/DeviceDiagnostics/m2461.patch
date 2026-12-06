@@ -1,0 +1,106 @@
+diff --git a/DeviceDiagnosticsLib/src/main/java/com/android/devicediagnostics/BatteryActivity.kt b/DeviceDiagnosticsLib/src/main/java/com/android/devicediagnostics/BatteryActivity.kt
+index 4f51691..a9a3f92 100644
+--- a/DeviceDiagnosticsLib/src/main/java/com/android/devicediagnostics/BatteryActivity.kt
++++ b/DeviceDiagnosticsLib/src/main/java/com/android/devicediagnostics/BatteryActivity.kt
+@@ -43,6 +43,16 @@ fun legacyHealthToStringId(value: Int): Int {
+     }
+ }
+ 
++/** Full-charge capacity as a percentage of design capacity, or -1 if unknown. */
++private fun maximumCapacityPercent(context: Context): Int {
++    val intent =
++        context.registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
++            ?: return -1
++    val max = intent.getIntExtra(BatteryManager.EXTRA_MAXIMUM_CAPACITY, -1) / 1000
++    val design = intent.getIntExtra(BatteryManager.EXTRA_DESIGN_CAPACITY, -1) / 1000
++    return if (max > 0 && design > 0) max * 100 / design else -1
++}
++
+ class BatteryInfoFragment(private val diagnostics: BatteryInfo, private val launchLevel: Int) :
+     PreferenceFragmentCompat() {
+     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
+@@ -50,12 +60,18 @@ class BatteryInfoFragment(private val diagnostics: BatteryInfo, private val laun
+ 
+         val locale = getDefaultLocale(activity!!)
+         val formatter = NumberFormatter.withLocale(locale)
++        // This device: the same figure as About phone > Battery info > Maximum capacity
++        // (full-charge / design capacity), not the HAL state-of-health value.
++        val local = !requireActivity().intent.hasExtra(BatteryActivity.INTENT_BATTERY_INFO)
++        val realPercent = if (local) maximumCapacityPercent(requireContext()) else -1
+         findPreference<BatteryHealthPreference>("health")!!.also {
+             it.diagnostics = diagnostics
+-            it.setPercent(max(0, diagnostics.stateOfHealth.toLong()), 100)
+-            if (diagnostics.hasStateOfHealth()) {
++            it.percentOverride = realPercent
++            val pct = if (realPercent > 0) realPercent else diagnostics.stateOfHealth
++            it.setPercent(max(0, pct.toLong()), 100)
++            if (realPercent > 0 || diagnostics.hasStateOfHealth()) {
+                 val percentString =
+-                    formatter.unit(MeasureUnit.PERCENT).format(diagnostics.stateOfHealth).toString()
++                    formatter.unit(MeasureUnit.PERCENT).format(pct).toString()
+                 it.setBottomSummary(getString(R.string.battery_health_summary_fmt, percentString))
+             } else {
+                 it.setBottomSummary(getString(R.string.battery_health_unavailable))
+@@ -63,6 +79,8 @@ class BatteryInfoFragment(private val diagnostics: BatteryInfo, private val laun
+             }
+         }
+ 
++        findPreference<Preference>("maximum_capacity")!!.isVisible = false
++
+         findPreference<Preference>("legacy_health")!!.also {
+             if (diagnostics.hasStateOfHealth()) {
+                 it.isVisible = false
+@@ -123,8 +141,10 @@ class BatteryHealthPreference(context: Context, attrs: AttributeSet) :
+     UsageProgressBarPreference(context, attrs) {
+ 
+     var diagnostics: BatteryInfo = BatteryInfo.getDefaultInstance()
++    var percentOverride: Int = -1
+ 
+     override fun getSummary(): CharSequence? {
++        if (percentOverride > 0) return percentOverride.toString() + "%"
+         if (!diagnostics.hasStateOfHealth()) {
+             return context.getString(R.string.unavailable)
+         }
+diff --git a/DeviceDiagnosticsLib/src/main/res/values-zh-rCN/strings.xml b/DeviceDiagnosticsLib/src/main/res/values-zh-rCN/strings.xml
+index 993850f..8131d72 100644
+--- a/DeviceDiagnosticsLib/src/main/res/values-zh-rCN/strings.xml
++++ b/DeviceDiagnosticsLib/src/main/res/values-zh-rCN/strings.xml
+@@ -60,6 +60,8 @@
+     <string name="visual_test_warning_summary" msgid="8088295720348050370">"以下测试需要目视检查并确认实体显示屏幕。确定要继续吗？"</string>
+     <string name="cancel" msgid="4173470896053421075">"取消"</string>
+     <string name="battery_health_title" msgid="3945318982701313271">"健康度"</string>
++    <string name="battery_maximum_capacity">最大容量</string>
++    <string name="battery_maximum_capacity_summary">%1$d mAh（%2$d%%）</string>
+     <string name="battery_manufacturing_date" msgid="5243620020486093692">"制造日期"</string>
+     <string name="battery_first_usage_date" msgid="1183985039020984695">"首次使用日期"</string>
+     <string name="battery_cycle_count" msgid="1002728954996996785">"循环次数"</string>
+diff --git a/DeviceDiagnosticsLib/src/main/res/values/strings.xml b/DeviceDiagnosticsLib/src/main/res/values/strings.xml
+index b055437..502fb9b 100644
+--- a/DeviceDiagnosticsLib/src/main/res/values/strings.xml
++++ b/DeviceDiagnosticsLib/src/main/res/values/strings.xml
+@@ -70,6 +70,8 @@
+ 
+   <!-- Battery screen -->
+   <string name="battery_health_title">Health</string>
++  <string name="battery_maximum_capacity">Maximum capacity</string>
++  <string name="battery_maximum_capacity_summary">%1$d mAh (%2$d%%)</string>
+   <string name="battery_manufacturing_date">Manufacturing date</string>
+   <string name="battery_first_usage_date">First usage date</string>
+   <string name="battery_cycle_count">Cycle count</string>
+diff --git a/DeviceDiagnosticsLib/src/main/res/xml/battery_preferences.xml b/DeviceDiagnosticsLib/src/main/res/xml/battery_preferences.xml
+index e9dda5a..0174e98 100644
+--- a/DeviceDiagnosticsLib/src/main/res/xml/battery_preferences.xml
++++ b/DeviceDiagnosticsLib/src/main/res/xml/battery_preferences.xml
+@@ -6,6 +6,12 @@
+       android:title="@string/battery_health_title"
+       android:summary="@string/unavailable" />
+ 
++  <Preference
++      android:key="maximum_capacity"
++      android:selectable="false"
++      android:title="@string/battery_maximum_capacity"
++      android:summary="@string/unavailable" />
++
+   <PreferenceCategory
+       android:key="part_history"
+       android:title="@string/battery_part_history">

@@ -1,0 +1,71 @@
+diff --git a/msdllib/src/com/google/android/msdl/domain/MSDLPlayerImpl.kt b/msdllib/src/com/google/android/msdl/domain/MSDLPlayerImpl.kt
+index 606f634..9dbd6f2 100644
+--- a/msdllib/src/com/google/android/msdl/domain/MSDLPlayerImpl.kt
++++ b/msdllib/src/com/google/android/msdl/domain/MSDLPlayerImpl.kt
+@@ -75,7 +75,8 @@ internal class MSDLPlayerImpl(
+             // 1. Create the effect
+             val composition: HapticComposition? = hapticData?.get() as? HapticComposition
+             val effect =
+-                if (useHapticFallbackForToken[token] == true) {
++                appleEffect(token)
++                    ?: if (useHapticFallbackForToken[token] == true) {
+                     composition?.fallbackEffect
+                 } else {
+                     when (properties) {
+@@ -113,6 +114,41 @@ internal class MSDLPlayerImpl(
+ 
+     override fun getHistory(): List<MSDLEvent> = historyLogger.getHistory()
+ 
++    /**
++     * m2461: Apple-style haptics for MSDL tokens (android.os.AppleHaptics, hidden API reached by
++     * reflection since msdl builds against system_current). Null -> default MSDL haptics.
++     */
++    private fun appleEffect(token: MSDLToken): VibrationEffect? {
++        val get = appleGet ?: return null
++        val pattern =
++            when (token) {
++                MSDLToken.SUCCESS,
++                MSDLToken.UNLOCK -> 0 // SUCCESS
++                MSDLToken.FAILURE,
++                MSDLToken.FAILURE_HIGH_EMPHASIS -> 1 // ERROR
++                MSDLToken.DRAG_INDICATOR_DISCRETE,
++                MSDLToken.DRAG_INDICATOR_CONTINUOUS -> 3 // SELECTION
++                MSDLToken.SWITCH_ON,
++                MSDLToken.SWIPE_THRESHOLD_INDICATOR,
++                MSDLToken.TAP_LOW_EMPHASIS -> 4 // IMPACT_LIGHT
++                MSDLToken.LONG_PRESS,
++                MSDLToken.TAP_MEDIUM_EMPHASIS -> 5 // IMPACT_MEDIUM
++                MSDLToken.TAP_HIGH_EMPHASIS -> 6 // IMPACT_HEAVY
++                MSDLToken.DRAG_THRESHOLD_INDICATOR_LIMIT -> 7 // IMPACT_RIGID
++                MSDLToken.SWITCH_OFF -> 8 // IMPACT_SOFT
++                MSDLToken.KEYPRESS_STANDARD,
++                MSDLToken.KEYPRESS_SPACEBAR,
++                MSDLToken.KEYPRESS_RETURN,
++                MSDLToken.KEYPRESS_DELETE -> 9 // KEYBOARD
++                else -> return null
++            }
++        return try {
++            get.invoke(null, pattern) as? VibrationEffect
++        } catch (t: Throwable) {
++            null
++        }
++    }
++
+     override fun toString(): String =
+         """
+             Default MSDL player implementation.
+@@ -122,6 +158,14 @@ internal class MSDLPlayerImpl(
+             .trimIndent()
+ 
+     companion object {
++        private val appleGet: java.lang.reflect.Method? =
++            try {
++                Class.forName("android.os.AppleHaptics")
++                    .getMethod("get", Int::class.javaPrimitiveType)
++            } catch (t: Throwable) {
++                null
++            }
++
+         val REQUIRED_PRIMITIVES =
+             listOf(
+                 VibrationEffect.Composition.PRIMITIVE_SPIN,

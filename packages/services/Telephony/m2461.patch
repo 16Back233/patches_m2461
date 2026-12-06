@@ -1,0 +1,305 @@
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index 3b9a57e..7a99186 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -32,6 +32,7 @@
+     <uses-permission android:name="android.permission.GRANT_RUNTIME_PERMISSIONS_TO_TELEPHONY_DEFAULTS" />
+ 
+     <uses-permission android:name="android.permission.BROADCAST_STICKY" />
++    <uses-permission android:name="com.qualcomm.permission.USE_QCRIL_MSG_TUNNEL" />
+     <uses-permission android:name="android.permission.CALL_PHONE" />
+     <uses-permission android:name="android.permission.CALL_PRIVILEGED" />
+     <!-- TELEPHONY_SECRET_CODE used to be sent by the Dialer app, but is now sent by
+diff --git a/src/com/android/phone/M2461R17Controller.java b/src/com/android/phone/M2461R17Controller.java
+new file mode 100644
+index 0000000..c62e022
+--- /dev/null
++++ b/src/com/android/phone/M2461R17Controller.java
+@@ -0,0 +1,213 @@
++package com.android.phone;
++
++import android.content.ComponentName;
++import android.content.Context;
++import android.content.Intent;
++import android.content.ServiceConnection;
++import android.database.ContentObserver;
++import android.os.Handler;
++import android.os.HandlerThread;
++import android.os.IBinder;
++import android.os.Parcel;
++import android.os.RemoteException;
++import android.provider.Settings;
++import android.telecom.TelecomManager;
++import android.telephony.SubscriptionInfo;
++import android.telephony.SubscriptionManager;
++import android.util.Log;
++import android.util.SparseIntArray;
++
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.nio.charset.StandardCharsets;
++import java.util.List;
++import java.util.concurrent.Executor;
++
++/** Applies Flyme's LTE Release 17 control through the original Qualcomm modem tunnel. */
++final class M2461R17Controller {
++    private static final String TAG = "M2461R17";
++    private static final String SETTING = "mz_lte_r17_enable";
++    private static final String TUNNEL_PACKAGE = "com.qualcomm.qcrilmsgtunnel";
++    private static final String TUNNEL_INTERFACE = TUNNEL_PACKAGE + ".IQcrilMsgTunnel";
++    private static final int MZ_OEM_HOOK_ID = 0x81f4e;
++    private static final int MZ_SET_LTE_R17 = 117;
++    private static final int PAYLOAD_BYTES = Integer.BYTES * 3;
++    private static final int UNSET = -1;
++    private static final long RETRY_DELAY_MS = 5000;
++
++    private final Context mContext;
++    private final Handler mHandler;
++    private final Executor mExecutor;
++    private final SubscriptionManager mSubscriptions;
++    private final TelecomManager mTelecom;
++    private final SparseIntArray mAppliedSubIds = new SparseIntArray();
++    private final Runnable mApply = this::apply;
++    private boolean mBound;
++    private IBinder mTunnel;
++
++    private final ServiceConnection mConnection = new ServiceConnection() {
++        @Override
++        public void onServiceConnected(ComponentName name, IBinder service) {
++            mTunnel = service;
++            mAppliedSubIds.clear();
++            apply();
++        }
++
++        @Override
++        public void onServiceDisconnected(ComponentName name) {
++            mTunnel = null;
++            mAppliedSubIds.clear();
++        }
++
++        @Override
++        public void onBindingDied(ComponentName name) {
++            mTunnel = null;
++            mContext.unbindService(this);
++            mBound = false;
++            scheduleRetry();
++        }
++
++        @Override
++        public void onNullBinding(ComponentName name) {
++            mContext.unbindService(this);
++            mBound = false;
++            Log.e(TAG, "Qualcomm modem tunnel returned no binder");
++        }
++    };
++
++    M2461R17Controller(Context context) {
++        mContext = context;
++        mSubscriptions = context.getSystemService(SubscriptionManager.class);
++        mTelecom = context.getSystemService(TelecomManager.class);
++        HandlerThread worker = new HandlerThread("M2461R17");
++        worker.start();
++        mHandler = new Handler(worker.getLooper());
++        mExecutor = mHandler::post;
++    }
++
++    void start() {
++        mContext.getContentResolver().registerContentObserver(
++                Settings.Global.getUriFor(SETTING), false, new ContentObserver(mHandler) {
++                    @Override
++                    public void onChange(boolean selfChange) {
++                        mAppliedSubIds.clear();
++                        apply();
++                    }
++                });
++        mSubscriptions.addOnSubscriptionsChangedListener(mExecutor,
++                new SubscriptionManager.OnSubscriptionsChangedListener() {
++                    @Override
++                    public void onSubscriptionsChanged() {
++                        apply();
++                    }
++                });
++        mHandler.post(mApply);
++    }
++
++    private void scheduleRetry() {
++        mHandler.removeCallbacks(mApply);
++        mHandler.postDelayed(mApply, RETRY_DELAY_MS);
++    }
++
++    private void apply() {
++        final int enabled = Settings.Global.getInt(mContext.getContentResolver(), SETTING, UNSET);
++        if (enabled != 0 && enabled != 1) {
++            return;
++        }
++        if (mTelecom.isInCall()) {
++            scheduleRetry();
++            return;
++        }
++        final List<SubscriptionInfo> activeSubscriptions =
++                mSubscriptions.getActiveSubscriptionInfoList();
++        if (activeSubscriptions == null || activeSubscriptions.isEmpty()) {
++            mAppliedSubIds.clear();
++            return;
++        }
++        for (int i = mAppliedSubIds.size() - 1; i >= 0; i--) {
++            final int slotId = mAppliedSubIds.keyAt(i);
++            final int subId = mAppliedSubIds.valueAt(i);
++            if (activeSubscriptions.stream().noneMatch(subscription ->
++                    subscription.getSimSlotIndex() == slotId
++                    && subscription.getSubscriptionId() == subId)) {
++                mAppliedSubIds.removeAt(i);
++            }
++        }
++        if (mTunnel == null) {
++            if (!mBound) {
++                Intent intent = new Intent().setClassName(TUNNEL_PACKAGE,
++                        TUNNEL_PACKAGE + ".QcrilMsgTunnelService");
++                try {
++                    mBound = mContext.bindService(intent, Context.BIND_AUTO_CREATE,
++                            mExecutor, mConnection);
++                    if (!mBound) {
++                        Log.w(TAG, "Could not bind the Qualcomm modem tunnel");
++                    }
++                } catch (SecurityException e) {
++                    Log.e(TAG, "Access to the Qualcomm modem tunnel was denied", e);
++                } finally {
++                    if (!mBound) {
++                        // A failed bind can still register a dispatcher in ContextImpl.
++                        try {
++                            mContext.unbindService(mConnection);
++                        } catch (IllegalArgumentException ignored) {
++                            // Binding failed before a dispatcher was registered.
++                        }
++                    }
++                }
++            }
++            return;
++        }
++
++        for (SubscriptionInfo subscription : activeSubscriptions) {
++            final int slotId = subscription.getSimSlotIndex();
++            final int subId = subscription.getSubscriptionId();
++            if (slotId < 0 || slotId > 1 || mAppliedSubIds.get(slotId, UNSET) == subId) {
++                continue;
++            }
++            if (mTelecom.isInCall()) {
++                scheduleRetry();
++                return;
++            }
++            try {
++                final int result = sendControl(enabled, slotId);
++                if (result >= 0) {
++                    mAppliedSubIds.put(slotId, subId);
++                }
++                Log.i(TAG, "LTE R17 requested: slot=" + slotId + ", enabled=" + enabled
++                        + ", result=" + result);
++            } catch (RemoteException | RuntimeException e) {
++                Log.e(TAG, "LTE R17 request failed for slot " + slotId, e);
++                return;
++            }
++        }
++    }
++
++    private int sendControl(int enabled, int slotId) throws RemoteException {
++        byte[] request = ByteBuffer.allocate(8 + Integer.BYTES * 2 + PAYLOAD_BYTES)
++                .order(ByteOrder.nativeOrder())
++                .put("QOEMHOOK".getBytes(StandardCharsets.US_ASCII))
++                .putInt(MZ_OEM_HOOK_ID)
++                .putInt(PAYLOAD_BYTES)
++                .putInt(MZ_SET_LTE_R17)
++                .putInt(enabled)
++                .putInt(slotId)
++                .array();
++        Parcel args = Parcel.obtain(mTunnel);
++        Parcel reply = Parcel.obtain();
++        try {
++            args.writeInterfaceToken(TUNNEL_INTERFACE);
++            args.writeByteArray(request);
++            args.writeInt(2048); // Maximum response buffer used by the stock QcRilHook.
++            args.writeInt(0); // The OEM Hook routes the command using the slot in the payload.
++            if (!mTunnel.transact(IBinder.FIRST_CALL_TRANSACTION, args, reply, 0)) {
++                throw new RemoteException("OEM Hook transaction unsupported");
++            }
++            reply.readException();
++            return reply.readInt();
++        } finally {
++            reply.recycle();
++            args.recycle();
++        }
++    }
++}
+diff --git a/src/com/android/phone/PhoneGlobals.java b/src/com/android/phone/PhoneGlobals.java
+index d707389..c3c6d53 100644
+--- a/src/com/android/phone/PhoneGlobals.java
++++ b/src/com/android/phone/PhoneGlobals.java
+@@ -559,6 +559,10 @@ public class PhoneGlobals extends ContextWrapper {
+                 DynamicRoutingController.getInstance().initialize(this);
+             }
+ 
++            if ("m2461".equals(android.os.Build.DEVICE)) {
++                new M2461R17Controller(this).start();
++            }
++
+             // Only bring up ImsResolver if the device supports having an IMS stack.
+             if (getPackageManager().hasSystemFeature(
+                     PackageManager.FEATURE_TELEPHONY_IMS)) {
+diff --git a/src/com/android/phone/settings/RadioInfo.java b/src/com/android/phone/settings/RadioInfo.java
+index 93fa85a..71650d1 100644
+--- a/src/com/android/phone/settings/RadioInfo.java
++++ b/src/com/android/phone/settings/RadioInfo.java
+@@ -714,7 +714,7 @@ public class RadioInfo extends CollapsingToolbarBaseActivity {
+         }
+ 
+         mRemovableEsimSwitch = (Switch) findViewById(R.id.removable_esim_switch);
+-        if (!IS_USER_BUILD) {
++        if (PhoneInformationUtil.canSetRemovableEsimAsDefault(this)) {
+             mRemovableEsimSwitch.setEnabled(true);
+             mRemovableEsimSwitch.setChecked(mTelephonyManager.isRemovableEsimDefaultEuicc());
+             mRemovableEsimSwitch.setOnCheckedChangeListener(mRemovableEsimChangeListener);
+diff --git a/src/com/android/phone/settings/hiddenmenu/PhoneInformationUtil.java b/src/com/android/phone/settings/hiddenmenu/PhoneInformationUtil.java
+index fca55e9..7881532 100644
+--- a/src/com/android/phone/settings/hiddenmenu/PhoneInformationUtil.java
++++ b/src/com/android/phone/settings/hiddenmenu/PhoneInformationUtil.java
+@@ -1122,6 +1122,12 @@ public class PhoneInformationUtil {
+         return "user".equals(Build.TYPE);
+     }
+ 
++    public static boolean canSetRemovableEsimAsDefault(Context context) {
++        return !isUserBuild() || ("m2461".equals(Build.DEVICE)
++                && context.getPackageManager().hasSystemFeature(
++                        PackageManager.FEATURE_TELEPHONY_EUICC));
++    }
++
+     /**
+      * Checks if the RadioInfo access is restricted for a specific phone ID.
+      *
+diff --git a/src/com/android/phone/settings/hiddenmenu/PhoneInformationV2FragmentDeviceDetails.java b/src/com/android/phone/settings/hiddenmenu/PhoneInformationV2FragmentDeviceDetails.java
+index 12c9dbd..8820d68 100644
+--- a/src/com/android/phone/settings/hiddenmenu/PhoneInformationV2FragmentDeviceDetails.java
++++ b/src/com/android/phone/settings/hiddenmenu/PhoneInformationV2FragmentDeviceDetails.java
+@@ -20,7 +20,6 @@ import android.content.DialogInterface;
+ import android.content.Intent;
+ import android.content.pm.ComponentInfo;
+ import android.content.res.Resources;
+-import android.os.Build;
+ import android.os.Bundle;
+ import android.telephony.SubscriptionManager;
+ import android.telephony.TelephonyManager;
+@@ -50,7 +49,6 @@ import java.util.Locale;
+ public class PhoneInformationV2FragmentDeviceDetails extends Fragment {
+     private static final String TAG = "PhoneInformationV2 DeviceDetails";
+     private PhoneInformationV2PhoneId mListener;
+-    private static final boolean IS_USER_BUILD = "user".equals(Build.TYPE);
+     private Context mContext;
+     private LinearLayout mPhoneButton0, mPhoneButton1;
+     private TextView mPhoneTitle0;
+@@ -173,7 +171,7 @@ public class PhoneInformationV2FragmentDeviceDetails extends Fragment {
+         mGid1 = (TextView) view.findViewById(R.id.gid1);
+         mCarrierId = (TextView) view.findViewById(R.id.carrier_id);
+         mRemovableEsimSwitch = (Switch) view.findViewById(R.id.removable_esim_switch);
+-        if (!IS_USER_BUILD) {
++        if (PhoneInformationUtil.canSetRemovableEsimAsDefault(requireContext())) {
+             mRemovableEsimSwitch.setEnabled(true);
+             mRemovableEsimSwitch.setChecked(mTelephonyManager.isRemovableEsimDefaultEuicc());
+             mRemovableEsimSwitch.setOnCheckedChangeListener(mRemovableEsimChangeListener);

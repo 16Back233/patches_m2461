@@ -1,0 +1,10 @@
+diff --git a/config/pixel.mk b/config/pixel.mk
+index 854d608..169133c 100644
+--- a/config/pixel.mk
++++ b/config/pixel.mk
+@@ -1,4 +1,4 @@
+-WITH_GMS := true
++WITH_GMS ?= true
+ 
+ # Pixel Clocks
+ $(call inherit-product, vendor/pixel/clocks/products/clocks.mk)

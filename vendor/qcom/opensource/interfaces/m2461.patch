@@ -1,0 +1,15 @@
+diff --git a/camera/postproc/aidl/Android.bp b/camera/postproc/aidl/Android.bp
+index 0c7964a..04d9b46 100644
+--- a/camera/postproc/aidl/Android.bp
++++ b/camera/postproc/aidl/Android.bp
+@@ -3,7 +3,9 @@
+ aidl_interface {
+     name: "vendor.qti.hardware.camera.postproc",
+     owner: "qti",
+-    vendor_available: true,
++    // m2461: vendor-only. /system gets the stock Meizu client lib (different V1 hash),
++    // see vendor/meizu/m2461/camera/Android.bp (flymecam_postproc-V1-ndk).
++    vendor: true,
+ 
+     srcs: ["vendor/qti/hardware/camera/postproc/*.aidl"],
+     imports: [

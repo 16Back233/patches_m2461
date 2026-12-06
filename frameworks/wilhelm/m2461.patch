@@ -1,0 +1,77 @@
+diff --git a/src/android/AudioPlayer_to_android.cpp b/src/android/AudioPlayer_to_android.cpp
+index 536d76f..26ed862 100644
+--- a/src/android/AudioPlayer_to_android.cpp
++++ b/src/android/AudioPlayer_to_android.cpp
+@@ -1598,11 +1598,12 @@ SLresult android_audioPlayer_realize(CAudioPlayer *pAudioPlayer, SLboolean async
+         audio_channel_mask_t channelMask;
+         channelMask = sles_to_audio_output_channel_mask(df_pcm->channelMask);
+ 
+-        // To maintain backward compatibility with previous releases, ignore
+-        // channel masks that are not indexed.
++        // Keep the legacy channel-count mapping for other positional PCM masks.
++        // Preserve the explicit top-side positions of 5.1.2 playback.
+         if (channelMask == AUDIO_CHANNEL_INVALID
+-                || audio_channel_mask_get_representation(channelMask)
+-                        == AUDIO_CHANNEL_REPRESENTATION_POSITION) {
++                || (channelMask != AUDIO_CHANNEL_OUT_5POINT1POINT2
++                        && audio_channel_mask_get_representation(channelMask)
++                                == AUDIO_CHANNEL_REPRESENTATION_POSITION)) {
+             channelMask = audio_channel_out_mask_from_count(df_pcm->numChannels);
+             SL_LOGI("Emulating old channel mask behavior "
+                     "(ignoring positional mask %#x, using default mask %#x based on "
+diff --git a/src/android/channels.cpp b/src/android/channels.cpp
+index f0eeb7c..a02033d 100644
+--- a/src/android/channels.cpp
++++ b/src/android/channels.cpp
+@@ -92,6 +92,10 @@ SLuint32 sles_channel_in_mask_from_count(unsigned channelCount) {
+  * masks.
+  */
+ SLuint32 sles_channel_count_from_mask(SLuint32 mask) {
++    if (mask == SL_ANDROID_SPEAKER_5DOT1DOT2) {
++        return popcount(mask);
++    }
++
+     audio_channel_representation_t rep
+         = sles_to_audio_channel_mask_representation(mask);
+ 
+@@ -218,6 +222,9 @@ static audio_channel_mask_t sles_to_android_mask_helper(
+  * Return an android output channel mask, as used in the AudioTrack constructor.
+  */
+ audio_channel_mask_t sles_to_audio_output_channel_mask(SLuint32 mask) {
++    if (mask == SL_ANDROID_SPEAKER_5DOT1DOT2) {
++        return AUDIO_CHANNEL_OUT_5POINT1POINT2;
++    }
+     return sles_to_android_mask_helper(mask, output_map, nOutputChannelMappings);
+ }
+ 
+diff --git a/src/android/channels.h b/src/android/channels.h
+index 7ba2dab..44c9f40 100644
+--- a/src/android/channels.h
++++ b/src/android/channels.h
+@@ -52,6 +52,10 @@
+         | SL_SPEAKER_FRONT_CENTER  | SL_SPEAKER_LOW_FREQUENCY| SL_SPEAKER_BACK_LEFT \
+         | SL_SPEAKER_BACK_RIGHT)
+ 
++// Some Android clients pass the platform's two top-side bits in an OpenSL ES PCM mask.
++#define SL_ANDROID_SPEAKER_5DOT1DOT2 (SL_ANDROID_SPEAKER_5DOT1 \
++        | (SLuint32) AUDIO_CHANNEL_OUT_TOP_SIDE_LEFT | (SLuint32) AUDIO_CHANNEL_OUT_TOP_SIDE_RIGHT)
++
+ #define SL_ANDROID_SPEAKER_7DOT1 (SL_ANDROID_SPEAKER_5DOT1 | SL_SPEAKER_SIDE_LEFT \
+         | SL_SPEAKER_SIDE_RIGHT)
+ 
+diff --git a/src/data.cpp b/src/data.cpp
+index fc6dffc..50549c2 100644
+--- a/src/data.cpp
++++ b/src/data.cpp
+@@ -462,6 +462,11 @@ static SLresult checkDataFormat(const char *name, void *pFormat, DataFormat *pDa
+ 
+                 SLuint32 mask = pDataFormat->mPCM.channelMask;
+                 SLuint32 count = sles_channel_count_from_mask(mask);
++                if (!isOutputFormat && mask == SL_ANDROID_SPEAKER_5DOT1DOT2) {
++                    SL_LOGE("%s: 5.1.2 channel mask is only supported for output", name);
++                    result = SL_RESULT_PARAMETER_INVALID;
++                    break;
++                }
+                 if (count != pDataFormat->mPCM.numChannels) {
+                     SL_LOGE("%s: requested %d channels but mask (0x%x) has %d channel bits set",
+                         name,

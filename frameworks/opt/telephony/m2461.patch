@@ -1,0 +1,92 @@
+diff --git a/src/java/com/android/internal/telephony/NetworkTypeController.java b/src/java/com/android/internal/telephony/NetworkTypeController.java
+index 6ff164e..318bb43 100644
+--- a/src/java/com/android/internal/telephony/NetworkTypeController.java
++++ b/src/java/com/android/internal/telephony/NetworkTypeController.java
+@@ -28,6 +28,7 @@ import android.net.Network;
+ import android.net.NetworkCapabilities;
+ import android.net.NetworkRequest;
+ import android.os.AsyncResult;
++import android.os.Build;
+ import android.os.Message;
+ import android.os.PersistableBundle;
+ import android.os.PowerManager;
+@@ -83,6 +84,10 @@ public class NetworkTypeController extends StateMachine {
+     private static final String TAG = "NetworkTypeController";
+     private static final String ICON_5G = "5g";
+     private static final String ICON_5G_PLUS = "5g_plus";
++    private static final Set<String> MEIZU_UNICOM_OPERATORS =
++            Set.of("46001", "46006", "46009", "46031", "46032", "45407");
++    private static final Set<String> MEIZU_TELECOM_OPERATORS =
++            Set.of("46003", "46005", "46011", "46012", "46013", "46050", "46051");
+     private static final String STATE_CONNECTED_NR_ADVANCED = "connected_mmwave";
+     private static final String STATE_CONNECTED_RRC_IDLE = "connected_rrc_idle";
+     private static final String STATE_CONNECTED = "connected";
+@@ -1488,7 +1493,7 @@ public class NetworkTypeController extends StateMachine {
+                     && anchorNrCellId != mLastAnchorNrCellId
+                     && isUsingPhysicalChannelConfigForRrcDetection()
+                     && !mPrimaryCellChangedWhileIdle
+-                    && !isNrAdvancedForPccFields(nrBandwidths, nrBands)) {
++                    && !isNrAdvancedForPccFields(nrBandwidths, nrBands, physicalChannelConfigs)) {
+                 log("Allow primary cell change once during RRC idle without changing state: "
+                         + mLastAnchorNrCellId + " -> " + anchorNrCellId);
+                 mPrimaryCellChangedWhileIdle = true;
+@@ -1834,10 +1839,12 @@ public class NetworkTypeController extends StateMachine {
+      * @return {@code true} if the device is in NR advanced mode (i.e. 5G+).
+      */
+     private boolean isNrAdvanced() {
+-        return isNrAdvancedForPccFields(mRatchetedNrBandwidths, mRatchetedNrBands);
++        return isNrAdvancedForPccFields(mRatchetedNrBandwidths, mRatchetedNrBands,
++                mPhysicalChannelConfigs);
+     }
+ 
+-    private boolean isNrAdvancedForPccFields(List<Integer> bandwidths, Set<Integer> bands) {
++    private boolean isNrAdvancedForPccFields(List<Integer> bandwidths, Set<Integer> bands,
++            @Nullable List<PhysicalChannelConfig> physicalChannelConfigs) {
+         // Check PCO requirement. For carriers using PCO to indicate whether the data connection is
+         // NR advanced capable, mNrAdvancedCapablePcoId should be configured to non-zero.
+         if (mNrAdvancedCapablePcoId > 0 && !mIsNrAdvancedAllowedByPco) {
+@@ -1866,7 +1873,43 @@ public class NetworkTypeController extends StateMachine {
+ 
+         // If all above tests passed, then check if the device is using millimeter wave bands or
+         // carrier designated bands.
+-        return isNrMmwave() || isAdditionalNrAdvancedBand(bands);
++        return isNrMmwave() || isAdditionalNrAdvancedBand(bands)
++                || ("m2461".equals(Build.DEVICE)
++                        && hasMeizuNrCarrierAggregation(physicalChannelConfigs));
++    }
++
++    private boolean hasMeizuNrCarrierAggregation(@Nullable List<PhysicalChannelConfig> configs) {
++        if (configs == null) {
++            return false;
++        }
++        int secondaryNrCells = 0;
++        boolean hasN78 = false;
++        for (PhysicalChannelConfig config : configs) {
++            if (config.getNetworkType() != TelephonyManager.NETWORK_TYPE_NR) {
++                continue;
++            }
++            hasN78 |= config.getBand() == 78;
++            if (config.getConnectionStatus() == CellInfo.CONNECTION_SECONDARY_SERVING) {
++                secondaryNrCells++;
++            }
++        }
++        if (secondaryNrCells >= 3) {
++            return true;
++        }
++        if (secondaryNrCells < 2 || !hasN78) {
++            return false;
++        }
++        String simOperator = TelephonyManager.from(mPhone.getContext())
++                .getSimOperatorNumericForPhone(mPhone.getPhoneId());
++        String networkOperator = mServiceState.getOperatorNumeric();
++        if (TextUtils.isEmpty(simOperator) || TextUtils.isEmpty(networkOperator)) {
++            return false;
++        }
++        // Flyme also shows 5G+ for two NR secondary cells with n78 on Unicom/Telecom.
++        return (MEIZU_UNICOM_OPERATORS.contains(simOperator)
++                && MEIZU_UNICOM_OPERATORS.contains(networkOperator))
++                || (MEIZU_TELECOM_OPERATORS.contains(simOperator)
++                        && MEIZU_TELECOM_OPERATORS.contains(networkOperator));
+     }
+ 
+     private boolean isNrMmwave() {
